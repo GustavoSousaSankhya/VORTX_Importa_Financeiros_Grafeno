@@ -35,7 +35,7 @@ public class ArquivoUtils {
 	    SessionHandle hnd = null;
 	    try {
 	        hnd = JapeSession.open();
-	        
+	        hnd.setCanTimeout(false);
 	        hnd.execWithTX(new JapeSession.TXBlock() {
 	            public void doWithTx() throws Exception {
 	                NativeSql nativeSql = new NativeSql(dwf.getJdbcWrapper());	

@@ -9,7 +9,9 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.concurrent.TimeoutException;
 
+import br.com.sankhya.nfe.ssl.SessionTimeoutMonitor;
 import com.sankhya.util.TimeUtils;
 
 import br.com.sankhya.extensions.actionbutton.AcaoRotinaJava;
@@ -26,6 +28,9 @@ import br.com.sankhya.modelcore.util.EntityFacadeFactory;
 import br.com.sankhya.ws.ServiceContext;
 
 public class MainBtoImportaFinan implements AcaoRotinaJava{
+
+    long startTime = System.currentTimeMillis();
+    final long TIMEOUT_MS = 60 * 60 * 1000; // 60 minutos
 	
 	JapeWrapper logDAO = JapeFactory.dao("AD_LOGIMPORTFINGRAF");
 	JapeWrapper importadorDAO = JapeFactory.dao("AD_IMPORTFINGRAF");
@@ -45,47 +50,73 @@ public class MainBtoImportaFinan implements AcaoRotinaJava{
     private int contadorLinhasArquivo = 1;
     ContextoAcao ctx;
 
-	@Override
-	public void doAction(ContextoAcao ctx) throws Exception {
-		
-		ServiceContext serviceContext = ServiceContext.getCurrent();
-        EntityFacade dwfFacade = EntityFacadeFactory.getDWFFacade();
-        this.ctx = ctx;
-        
-        String[] cabecalho = { "IDFATURA", "CNPJCLIENTE", "PARTICIPANTE", "VLROPERACAO", "CODPROD", "CODCTABCOINT", "STATUSFATURA"
-        		,"MOTIVOSTATUS", "DTFATURA", "DTBAIXA", "VLRBAIXA", "VLRABERTO", "TIPMOVIMENTO", "CNPJPARCCOBR", "TIPOPARCCOBR", "PARTEGRAFENO", "REPASSE", "CNPJEMP", "CODCONTA"};
-        
+    @Override
+    public void doAction(ContextoAcao ctx) throws Exception {
+
         try {
-        	
-            idTelaArquivo = getIdTelaArquivo(ctx);
-            
-            arquivoUtilsCusto = new ArquivoUtils(this.idTelaArquivo);
-            arquivoUtilsCusto.findIndexCabecalho(cabecalho);
-            
-            encontraImportacao();
-            if(verificaStatusImportacao()) {
-            	ctx.setMensagemRetorno("Arquivo já importado");
-            	return;
+            ServiceContext serviceContext = ServiceContext.getCurrent();
+            EntityFacade dwfFacade = EntityFacadeFactory.getDWFFacade();
+            this.ctx = ctx;
+
+            String[] cabecalho = { "IDFATURA", "CNPJCLIENTE", "PARTICIPANTE", "VLROPERACAO", "CODPROD", "CODCTABCOINT", "STATUSFATURA"
+                    ,"MOTIVOSTATUS", "DTFATURA", "DTBAIXA", "VLRBAIXA", "VLRABERTO", "TIPMOVIMENTO", "CNPJPARCCOBR", "TIPOPARCCOBR", "PARTEGRAFENO", "REPASSE", "CNPJEMP", "CODCONTA"};
+
+            // Verifica timeout periodicamente
+            checkTimeout(startTime, TIMEOUT_MS);
+
+            try {
+
+                idTelaArquivo = getIdTelaArquivo(ctx);
+
+                arquivoUtilsCusto = new ArquivoUtils(this.idTelaArquivo);
+                arquivoUtilsCusto.findIndexCabecalho(cabecalho);
+
+                checkTimeout(startTime, TIMEOUT_MS);
+
+                encontraImportacao();
+                if(verificaStatusImportacao()) {
+                    ctx.setMensagemRetorno("Arquivo jÃ¡ importado");
+                    return;
+                }
+                limpaLog();
+                verificaArquivo();
+
+                checkTimeout(startTime, TIMEOUT_MS);
+
+                if (!isErro) {
+                    montaFinanceirosModel();
+                    checkTimeout(startTime, TIMEOUT_MS);
+
+                    insereDadosImportacao();
+                    ctx.setMensagemRetorno("Movimentos importados com sucesso!");
+                }else {
+                    insereStatusErroImportacao();
+                    ctx.setMensagemRetorno("Erro na importacao verifique o log");
+                }
+            } catch (TimeoutException e) {
+                ctx.setMensagemRetorno("Erro: " + e.getMessage());
+                throw e;
+            } catch (Exception e) {
+                ctx.setMensagemRetorno("Erro: " + e.getMessage());
+                System.out.println("br.com.sankhya.metropolitana.importfaturgraf.MainBtoImportaFinan()" + e.getMessage());
+                System.out.println("Erro importador de financeiros grafeno");
+                e.printStackTrace();
             }
-            limpaLog();
-            verificaArquivo();
-            if (!isErro) {
-            	System.out.println("Caiu sem erro");
-            	montaFinanceirosModel();
-            	insereDadosImportacao();
-            	System.out.println("Finalizou o código aqui!");
-            	//ctx.setMensagemRetorno("Movimentos importados com sucesso!");
-            }else {
-                insereStatusErroImportacao();
-                ctx.setMensagemRetorno("Erro na importacao verifique o log");
-            }
-		} catch (Exception e) {
-			ctx.setMensagemRetorno("Erro: " + e.getMessage());
-            System.out.println("br.com.sankhya.metropolitana.importfaturgraf.MainBtoImportaFinan()" + e.getMessage());
-            System.out.println("Erro importador de financeiros grafeno");
-            e.printStackTrace();
-		}
-	}
+
+        } catch (TimeoutException e) {
+            ctx.setMensagemRetorno("Erro: ImportaÃ§Ã£o cancelada - timeout de 60 minutos excedido");
+            System.out.println("ImportaÃ§Ã£o cancelada por timeout");
+            // Realize rollback da transaÃ§Ã£o manual se necessÃ¡rio
+            throw e;
+        }
+    }
+
+    private void checkTimeout(long startTime, long timeoutMs) throws TimeoutException {
+        long elapsedTime = System.currentTimeMillis() - startTime;
+        if (elapsedTime > timeoutMs) {
+            throw new TimeoutException("Timeout de " + (timeoutMs/60000) + " minutos excedido");
+        }
+    }
 	
     private void verificaArquivo() throws Exception {
         String[] linhasArquivo = this.arquivoUtilsCusto.getArquivoString().split("\n");
@@ -116,29 +147,29 @@ public class MainBtoImportaFinan implements AcaoRotinaJava{
                 String cnpjEmp = linhaSeparadas[this.arquivoUtilsCusto.getIndexCabecalho("CNPJEMP")];
                 
                 if (isNuloOuemBranco(idFatura)) {
-                    geraErro("IDFATURA está em branco!");
+                    geraErro("IDFATURA esta em branco!");
                     return;
                 }
                 
                 if (isNuloOuemBranco(vlrOperacao)) {
-                    geraErro("VLROPERACAO está em branco!");
+                    geraErro("VLROPERACAO esta em branco!");
                     return;
                 }
                 
                 if (isNuloOuemBranco(codctabcoint)) {
-                    geraErro("CODCTABCOINT está em branco!");
+                    geraErro("CODCTABCOINT esta em branco!");
                     return;
                 }
                 
                 if (isNuloOuemBranco(vlrBaixa) && isNuloOuemBranco(vlrAberto)) {
-                    geraErro("Valor Baixa e Valor em Aberto estão em branco, preencha uma das colunas!");
+                    geraErro("Valor Baixa e Valor em Aberto estao em branco, preencha uma das colunas!");
                     return;
                 }
                 verificaCliente(cnpjCliente);
                 verificaClienteCobranca(cnpjParcCobranca);
                 verificaCNPJCliente(cnpjCliente, cnpjParcCobranca);
                 if (isNuloOuemBranco(participante)) {
-                    geraErro("PARTICIPANTE está em branco!");
+                    geraErro("PARTICIPANTE esta em branco!");
                     return;
                 }
 
@@ -146,7 +177,7 @@ public class MainBtoImportaFinan implements AcaoRotinaJava{
                 verificaStatusFatura(statusFatura);
                 verificaMotivoStatus(motivoStatus);
                 if (isNuloOuemBranco(dtFatura)) {
-                    geraErro("DTFATURA está em branco!");
+                    geraErro("DTFATURA esta em branco!");
                     return;
                 }
                 verificaTipoMovimento(tipoMovimento);
@@ -174,25 +205,26 @@ public class MainBtoImportaFinan implements AcaoRotinaJava{
         for (int i = 0; i < linhasParaProcessar.size(); i += tamanhoLote) {
             int fim = Math.min(i + tamanhoLote, linhasParaProcessar.size());
             List<String> lote = linhasParaProcessar.subList(i, fim);
-                 
+            checkTimeout(startTime, TIMEOUT_MS);
+
             processarLoteFinanceiro(lote);
            
         }
     }
 
     private void processarLoteFinanceiro(List<String> lote) throws Exception {
-    	System.out.println("Processar Lote Financeiro");
         SessionHandle hnd = null;
         try {
             hnd = JapeSession.open();
-	        hnd.setSessionTimeout(120);
+            //hnd.setCanTimeout(true);
+	        //hnd.setSessionTimeout(1);
             hnd.execWithTX(new JapeSession.TXBlock() {
                 public void doWithTx() throws Exception {
                 	
                     for (String linha : lote) {
+                        checkTimeout(startTime, TIMEOUT_MS);
                         FinanceirosModel financeiro = processarLinhaFinanceiro(linha);
                         inserirFinanceiroAnalitico(financeiro);
-                        System.out.println("Caiu aqui");
                     }
                 }
             });
@@ -203,7 +235,6 @@ public class MainBtoImportaFinan implements AcaoRotinaJava{
     }
 
     private FinanceirosModel processarLinhaFinanceiro(String linha) throws Exception {
-    	System.out.println("Processar linha financeiro");
         String[] linhaSeparadas = linha.split(";");
         String idFatura = linhaSeparadas[this.arquivoUtilsCusto.getIndexCabecalho("IDFATURA")];
         String cnpjCliente = linhaSeparadas[this.arquivoUtilsCusto.getIndexCabecalho("CNPJCLIENTE")];
@@ -254,7 +285,6 @@ public class MainBtoImportaFinan implements AcaoRotinaJava{
     }
 
     private void inserirFinanceiroAnalitico(FinanceirosModel financeiro) throws Exception {
-    	System.out.println("Insere financeiro");
         DynamicVO financeiroAnalitico = financeirosDAO.create()
             .set("IDFATURA", financeiro.getIdFatura())
             .set("CNPJCLIENTE", financeiro.getCnpjCliente())
@@ -280,7 +310,7 @@ public class MainBtoImportaFinan implements AcaoRotinaJava{
             .set("IDIMPORTACAO", idTelaArquivo)
             .save();
             
-        // Se precisar salvar no movGeradosDAO, pode fazer aqui também
+        // Se precisar salvar no movGeradosDAO, pode fazer aqui tambam
         /*movGeradosDAO.create()
             .set("IDIMPORTACAO", this.idTelaArquivo)
             .set("IDMOVIMENTO", financeiroAnalitico.asBigDecimal("ID"))
@@ -291,7 +321,7 @@ public class MainBtoImportaFinan implements AcaoRotinaJava{
 		SessionHandle hnd = null;
 		try {
 			hnd = JapeSession.open();
-	        hnd.setSessionTimeout(120);
+	        hnd.setCanTimeout(false);
 
 			hnd.execWithTX(new JapeSession.TXBlock() {
 				public void doWithTx() throws Exception {
@@ -312,14 +342,14 @@ public class MainBtoImportaFinan implements AcaoRotinaJava{
         }
         	
     	if (produtoDAO.findByPK(new BigDecimal(codprodString)) == null) {
-    		geraErro("Produto '" + codprodString + "' não encontrado");
+    		geraErro("Produto '" + codprodString + "' nao encontrado");
     	}
         
     }
     
     private void isNuLoGenerico(String campo) throws Exception {
     	if(isNuloOuemBranco(campo)) {
-    		geraErro(campo+" Está em branco");
+    		geraErro(campo+" Esta em branco");
     		return;
     	}
     }
@@ -334,12 +364,12 @@ public class MainBtoImportaFinan implements AcaoRotinaJava{
         
         if(!isNuloOuemBranco(cnpjCliente)) {
         	if (parceiroDAO.findOne("CGC_CPF = ?",cnpjCliente) == null) {
-        		geraErro("CNPJ '" + cnpjCliente + "' não encontrado no sistema");
+        		geraErro("CNPJ '" + cnpjCliente + "' nao encontrado no sistema");
         	}
         }else {
             if(!isNuloOuemBranco(cnpjParcCobranca)) {
             	if (parceiroDAO.findOne("CGC_CPF = ?",cnpjParcCobranca) == null) {
-            		geraErro("CNPJ do parceiro Cobrança'" + cnpjParcCobranca + "' não encontrado no sistema");
+            		geraErro("CNPJ do parceiro Cobranaa'" + cnpjParcCobranca + "' nao encontrado no sistema");
             	}
             }
         }
@@ -350,7 +380,7 @@ public class MainBtoImportaFinan implements AcaoRotinaJava{
         if (tipoParceiro != null) {
             String tipoTrimmed = tipoParceiro.trim();
             if (!tipoTrimmed.isEmpty() && !"OR".equals(tipoTrimmed) && !"TE".equals(tipoTrimmed)) {
-                geraErro("Tipo do Parceiro não é uma opção do sistema: Originador(OR), Terceiro(TE) ou Titular(Deixar em branco)!");
+                geraErro("Tipo do Parceiro nao a uma opaao do sistema: Originador(OR), Terceiro(TE) ou Titular(Deixar em branco)!");
             }
         }
     }
@@ -362,7 +392,7 @@ public class MainBtoImportaFinan implements AcaoRotinaJava{
         }
             	
     	if(!"F".equals(tipoMovimento.trim()) && !"C".equals(tipoMovimento.trim()) && !"E".equals(tipoMovimento.trim())) {
-    		 geraErro("Tipo do Movimento não é uma opção do sistema: Faturamento(F), Cancelado(C) ou Estorno(E)!");
+    		 geraErro("Tipo do Movimento nao a uma opaao do sistema: Faturamento(F), Cancelado(C) ou Estorno(E)!");
              return;
     	}
     
@@ -376,7 +406,7 @@ public class MainBtoImportaFinan implements AcaoRotinaJava{
         }
             	
     	if(empresaDAO.findOne("CGC = ?",cnpjEmpresa) == null) {
-    		 geraErro("Empresa não foi encontrada no sistema, CNPJEMP inválido");
+    		 geraErro("Empresa nao foi encontrada no sistema, CNPJEMP invalido");
              return;
     	}
     
@@ -390,7 +420,7 @@ public class MainBtoImportaFinan implements AcaoRotinaJava{
         }
             	
     	if(parceiroDAO.findOne("CGC_CPF = ?",cnpjParc) == null) {
-    		 geraErro("Cliente não foi encontrado no sistema, CNPJCLIENTE inválido");
+    		 geraErro("Cliente nao foi encontrado no sistema, CNPJCLIENTE invalido");
              return;
     	}
     
@@ -404,7 +434,7 @@ public class MainBtoImportaFinan implements AcaoRotinaJava{
         }
             	
     	if(parceiroDAO.findOne("CGC_CPF = ?",cnpjParcCobr) == null) {
-    		 geraErro("Cliente não foi encontrado no sistema, CNPJPARCCOBR inválido");
+    		 geraErro("Cliente nao foi encontrado no sistema, CNPJPARCCOBR invalido");
              return;
     	}
     
@@ -418,7 +448,7 @@ public class MainBtoImportaFinan implements AcaoRotinaJava{
         }
     	
     	if(!"PN".equals(motivoStatus.trim()) && !"PE".equals(motivoStatus.trim()) && !"PG".equals(motivoStatus.trim()) && !"RM".equals(motivoStatus.trim())) {
-    		 geraErro("Motivo do Status não é uma opção do sistema: Pendente(PN), Perda(PE), Pago(PG) ou Recebimento em outro meio(RM) !");
+    		 geraErro("Motivo do Status nao a uma opaao do sistema: Pendente(PN), Perda(PE), Pago(PG) ou Recebimento em outro meio(RM) !");
              return;
     	}
     
@@ -432,7 +462,7 @@ public class MainBtoImportaFinan implements AcaoRotinaJava{
         }
     	
     	if(!"BA".equals(statusFatura.trim()) && !"PA".equals(statusFatura.trim()) && !"PE".equals(statusFatura.trim())) {
-    		 geraErro("Status da Fatura não é uma opção do sistema: Baixado(BA), Baixa Parcial(PA) ou Pendente(PE)!");
+    		 geraErro("Status da Fatura nao a uma opaao do sistema: Baixado(BA), Baixa Parcial(PA) ou Pendente(PE)!");
              return;
     	}
 
@@ -457,7 +487,7 @@ public class MainBtoImportaFinan implements AcaoRotinaJava{
         SessionHandle hnd = null;
         try {
             hnd = JapeSession.open();
-            hnd.setSessionTimeout(120);            
+	        hnd.setCanTimeout(false);
             BigDecimal idTelaArquivoFinal = this.idTelaArquivo;
             int contadorLinhasFinal = this.contadorLinhasArquivo;
             
@@ -493,7 +523,7 @@ public class MainBtoImportaFinan implements AcaoRotinaJava{
    	 SessionHandle hnd = null;
 	    try {
 	        hnd = JapeSession.open();
-	        hnd.setSessionTimeout(120);	        
+	        hnd.setCanTimeout(false);
 	        JapeWrapper importadorDAO = this.importadorDAO;
 	        DynamicVO importaVO = this.importaVO;
 	        
@@ -520,7 +550,7 @@ public class MainBtoImportaFinan implements AcaoRotinaJava{
 		DynamicVO importaVO = this.importaVO;
 		try {
 			hnd = JapeSession.open();
-			hnd.setSessionTimeout(120);
+			hnd.setCanTimeout(false);
 			hnd.execWithTX(new JapeSession.TXBlock() {
 				public void doWithTx() throws Exception {
 					BigDecimal codUsu = usuDAO.findByPK(ctx.getUsuarioLogado()).asBigDecimal("CODUSU");

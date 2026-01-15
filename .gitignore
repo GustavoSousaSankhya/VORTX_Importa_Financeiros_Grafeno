@@ -1,4 +1,7 @@
 # Ignorar a pasta LIBS
+.idea/
+
+# Ignorar a pasta LIBS
 LIBS/
 
 ### Java ###
